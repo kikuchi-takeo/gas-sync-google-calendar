@@ -12,6 +12,9 @@ const MIN_SYNC_DATE = getRelativeDate(-1);
 const MAX_SYNC_DATE = getRelativeDate(30);
 // [OPTIONAL] Slack Incoming Webhook to notify warnings to Slack channel. If empty, warnings to be notified to your email address
 const SLACK_INCOMING_WEBHOOK = '';
+// [REQUIRED] Set true on ONE of the two accounts only. When responses already differ and no sync history exists
+//            (e.g. right after introducing this logic), the response of the PRIMARY account wins.
+const IS_PRIMARY = false;
 // [DO NOT UPDATE]
 const CALENDAR_IDS = [HOST_ID, GUEST_IDS].flat();
 
@@ -105,6 +108,7 @@ function sync() {
   } while (pageToken);
 
   properties.setProperty('syncToken', events.nextSyncToken);
+
 }
 
 function getRelativeDate(daysOffset) {
@@ -147,28 +151,85 @@ function inviteAttendees(event) {
   return false; // Event is not modified
 }
 
-// Sync status of the event when needed. Return true when the event is modified
+// Sync status of the event when needed. Return true when the event is modified.
+// The last synced status is stored in the private extended property of this calendar's copy of the event,
+// so that we can tell which side changed its response since the last sync (the side that changed wins).
+// This script can only change the response status of HOST_ID, so deploy it on each account.
 function syncResponseStatus(event) {
-  const attendeesStatus = event.attendees.filter(attendee => (
-    GUEST_IDS.includes(attendee.email) && attendee.responseStatus && attendee.responseStatus !== 'needsAction'
-  )).map(attendee => attendee.responseStatus);
-  const myStatus = event.attendees.filter(attendee => attendee.email === HOST_ID)[0].responseStatus;
-  const isAllStatusEqual = attendeesStatus.every(status => status === attendeesStatus[0]);
+  const me = event.attendees.find(attendee => attendee.email === HOST_ID);
+  if (!me) return false;
+  const myStatus = me.responseStatus || 'needsAction';
+  const otherStatuses = event.attendees
+    .filter(attendee => GUEST_IDS.includes(attendee.email))
+    .map(attendee => attendee.responseStatus || 'needsAction')
+    .filter(status => status !== 'needsAction');
+  const recordedStatus = getLastSyncedStatus(event);
+  const lastSynced = recordedStatus || 'needsAction';
 
-  if (attendeesStatus.length > 0 && isAllStatusEqual && (myStatus === 'needsAction' || !myStatus)) {
-    event.attendees = event.attendees.map(attendee => {
-      if (attendee.email === HOST_ID) attendee.responseStatus = attendeesStatus[0];
-      return attendee;
-    });
-    Logger.log(`Syncing status: ${getSummaryForLog(event)}`);
-    return true; // Event is modified
-  } else if (!isAllStatusEqual || (attendeesStatus.length > 0 && attendeesStatus[0] !== myStatus)) {
+  if (otherStatuses.some(status => status !== otherStatuses[0])) {
     warn(`Calendar sync failed: ${getSummaryForLog(event)}`);
     Logger.log(`Syncing status failed: ${getSummaryForLog(event)}`);
-  } else {
-    Logger.log(`Status already synced: ${getSummaryForLog(event)}`);
+    return false;
   }
-  return false; // Event is not mofidied
+  if (otherStatuses.length === 0) {
+    Logger.log(`No response from other calendar(s): ${getSummaryForLog(event)}`);
+    return false;
+  }
+
+  const otherStatus = otherStatuses[0];
+  if (myStatus === otherStatus) {
+    if (lastSynced === myStatus) {
+      Logger.log(`Status already synced: ${getSummaryForLog(event)}`);
+      return false;
+    }
+    setLastSyncedStatus(event, myStatus); // Both sides agree. Remember it.
+    Logger.log(`Recording synced status: ${getSummaryForLog(event)}`);
+    return true; // Event is modified
+  }
+
+  // First sync of an event whose responses already differ: we cannot tell which side changed,
+  // so the side configured as PRIMARY wins.
+  if (!recordedStatus && myStatus !== 'needsAction') {
+    if (IS_PRIMARY) {
+      setLastSyncedStatus(event, myStatus); // Keep my response; the other side will follow
+      Logger.log(`Initial sync, keeping my status: ${getSummaryForLog(event)}`);
+    } else {
+      me.responseStatus = otherStatus; // Follow the primary side
+      setLastSyncedStatus(event, otherStatus);
+      Logger.log(`Initial sync, following primary status: ${getSummaryForLog(event)}`);
+    }
+    return true; // Event is modified
+  }
+
+  const myChanged = myStatus !== lastSynced;
+  const otherChanged = otherStatus !== lastSynced;
+  if (otherChanged && !myChanged) {
+    // The other side changed: follow it
+    me.responseStatus = otherStatus;
+    setLastSyncedStatus(event, otherStatus);
+    Logger.log(`Syncing status: ${getSummaryForLog(event)}`);
+    return true; // Event is modified
+  }
+  if (myChanged && !otherChanged) {
+    // I changed: the other calendar's script is responsible for following it
+    Logger.log(`Waiting for the other calendar to follow: ${getSummaryForLog(event)}`);
+    return false;
+  }
+
+  // Both sides changed to different responses
+  warn(`Calendar sync failed: ${getSummaryForLog(event)}`);
+  Logger.log(`Syncing status failed: ${getSummaryForLog(event)}`);
+  return false; // Event is not modified
+}
+
+function getLastSyncedStatus(event) {
+  return event.extendedProperties && event.extendedProperties.private && event.extendedProperties.private.lastSyncedStatus;
+}
+
+function setLastSyncedStatus(event, status) {
+  event.extendedProperties = event.extendedProperties || {};
+  event.extendedProperties.private = event.extendedProperties.private || {};
+  event.extendedProperties.private.lastSyncedStatus = status;
 }
 
 function getSummaryForLog(event) {

@@ -12,7 +12,7 @@ e.g. You have `a@gmail.com` and `b@gmail.com`
 - Check guests of each event
 - If `b@gmail.com` is not invited to the event, the script invites `b@gmail.com`
 - If `b@gmail.com` is already invited and has set a YES/NO status, the script updates the status of `a@gmail.com`
-- If `a@gmail.com` and `b@gmail.com` have opposite statuses, the script notifies Slack
+- If `a@gmail.com` and `b@gmail.com` have opposite statuses, the script follows the side that changed its status last (see below)
 
 **`b@gmail.com`**
 
@@ -20,7 +20,17 @@ e.g. You have `a@gmail.com` and `b@gmail.com`
 - Check guests of each event
 - If `a@gmail.com` is not invited to the event, the script invites `a@gmail.com`
 - If `a@gmail.com` is already invited and has set a YES/NO status, the script updates the status of `b@gmail.com`
-- If `a@gmail.com` and `b@gmail.com` have opposite statuses, the script notifies Slack
+- If `a@gmail.com` and `b@gmail.com` have opposite statuses, the script follows the side that changed its status last (see below)
+
+### Conflicting statuses
+
+If the statuses differ, the script follows the side that changed its status last. It notifies Slack only when both sides changed to different statuses.
+
+### Primary account
+
+Set `IS_PRIMARY` to `true` on **exactly one** of the two accounts.
+
+- Statuses that already differ before the first sync: the primary account wins
 
 ## How to use
 
@@ -28,9 +38,10 @@ e.g. You have `a@gmail.com` and `b@gmail.com`
 
 ### Set up a variable
 
-To execute the GAS, please configure `GUEST_IDS`.
+To execute the GAS, please configure `GUEST_IDS` and `IS_PRIMARY`.
 
 - `GUEST_IDS`: Email address(es) that you want to invite as guests for your events.
+- `IS_PRIMARY`: `true` on exactly one of your two accounts, `false` on the other. **Do not forget to set it** (the default is `false`).
 
 ### Add Calendar Service
 
