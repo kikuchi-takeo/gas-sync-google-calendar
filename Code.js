@@ -14,7 +14,7 @@ const MAX_SYNC_DATE = getRelativeDate(30);
 const SLACK_INCOMING_WEBHOOK = '';
 // [REQUIRED] Set true on ONE of the two accounts only. When responses already differ and no sync history exists
 //            (e.g. right after introducing this logic), the response of the PRIMARY account wins.
-const IS_PRIMARY = false;
+const IS_PRIMARY = false; // The primary account also invites guest(s) to its out of office events
 // [DO NOT UPDATE]
 const CALENDAR_IDS = [HOST_ID, GUEST_IDS].flat();
 
@@ -109,6 +109,14 @@ function sync() {
 
   properties.setProperty('syncToken', events.nextSyncToken);
 
+  if (IS_PRIMARY) {
+    try {
+      syncOutOfOfficeOnly();
+    } catch (e) {
+      warn(`Out of office sync failed: ${e.message}`);
+      Logger.log(`Out of office sync failed: ${e.message}`);
+    }
+  }
 }
 
 function getRelativeDate(daysOffset) {
@@ -220,6 +228,103 @@ function syncResponseStatus(event) {
   warn(`Calendar sync failed: ${getSummaryForLog(event)}`);
   Logger.log(`Syncing status failed: ${getSummaryForLog(event)}`);
   return false; // Event is not modified
+}
+
+// Out of office events cannot have attendees, and calendars cannot be shared across the organizations in detail.
+// So the primary account (IS_PRIMARY = true) creates, for each of its own out of office events, a regular event
+// "[Out of office] ..." in its own calendar and invites the guest(s). The guest account then follows the response
+// by the usual response status sync. Copies whose source no longer exists are removed (= cancelled for the guests).
+// Can also be run manually from the editor. It does not use or update the syncToken.
+function syncOutOfOfficeOnly() {
+  if (!IS_PRIMARY) {
+    Logger.log('IS_PRIMARY is false. Out of office events are invited from the primary account.');
+    return;
+  }
+  const keptCopyIds = new Set();
+  const options = {
+    maxResults: 100,
+    timeMin: MIN_SYNC_DATE.toISOString(),
+    timeMax: MAX_SYNC_DATE.toISOString(),
+    eventTypes: ['outOfOffice'],
+  };
+  do {
+    const events = Calendar.Events.list(HOST_ID, options);
+    (events.items || []).filter(event => event.status !== 'cancelled' && !event.recurringEventId).forEach(event => {
+      if (copyOutOfOffice(event)) keptCopyIds.add(getOutOfOfficeCopyId(event));
+    });
+    options.pageToken = events.nextPageToken;
+  } while (options.pageToken);
+  removeStaleOutOfOfficeCopies(keptCopyIds);
+}
+
+// Event id of the copy. Deterministic (hex of the source id) so no mapping needs to be stored.
+// Calendar event ids only accept a-v and 0-9, and hex digits satisfy it.
+function getOutOfOfficeCopyId(event) {
+  const hex = event.id.split('').map(c => c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+  return `ooo${hex}`;
+}
+
+// Create or update the regular event that invites guests to an out of office. Return false when it failed.
+function copyOutOfOffice(event) {
+  const copyId = getOutOfOfficeCopyId(event);
+  const desired = {
+    summary: `[Out of office] ${event.summary || ''}`.trim(),
+    description: event.description,
+    start: event.start,
+    end: event.end,
+    recurrence: event.recurrence,
+  };
+  try {
+    let existing = null;
+    try {
+      existing = Calendar.Events.get(HOST_ID, copyId);
+    } catch (e) {
+      existing = null; // Not found
+    }
+
+    if (!existing) {
+      const body = Object.assign({ id: copyId, status: 'confirmed', transparency: 'opaque' }, desired, {
+        attendees: GUEST_IDS.map(email => ({ email: email })).concat([{ email: HOST_ID, responseStatus: 'accepted' }]),
+        extendedProperties: { private: { oooCopy: 'true' } },
+      });
+      Calendar.Events.insert(body, HOST_ID, { sendUpdates: 'all' });
+      Logger.log(`Created out of office invitation: ${getSummaryForLog(event)}`);
+    } else if (isOutOfOfficeCopyChanged(existing, desired)) {
+      // Update only when needed, to avoid sending update notifications every time
+      Object.assign(existing, desired, { status: 'confirmed' });
+      Calendar.Events.update(existing, HOST_ID, copyId, { sendUpdates: 'all' });
+      Logger.log(`Updated out of office invitation: ${getSummaryForLog(event)}`);
+    }
+    return true;
+  } catch (e) {
+    warn(`Out of office copy failed: ${getSummaryForLog(event)} (${e.message})`);
+    Logger.log(`Out of office copy failed: ${getSummaryForLog(event)} (${e.message})`);
+    return false;
+  }
+}
+
+function isOutOfOfficeCopyChanged(existing, desired) {
+  if (existing.status === 'cancelled') return true;
+  return ['summary', 'description', 'start', 'end', 'recurrence']
+    .some(key => JSON.stringify(existing[key] || null) !== JSON.stringify(desired[key] || null));
+}
+
+// Remove copies in the sync range whose source out of office no longer exists
+function removeStaleOutOfOfficeCopies(keptCopyIds) {
+  const options = {
+    maxResults: 100,
+    timeMin: MIN_SYNC_DATE.toISOString(),
+    timeMax: MAX_SYNC_DATE.toISOString(),
+    privateExtendedProperty: ['oooCopy=true'],
+  };
+  do {
+    const copies = Calendar.Events.list(HOST_ID, options);
+    (copies.items || []).filter(copy => !keptCopyIds.has(copy.id)).forEach(copy => {
+      Calendar.Events.remove(HOST_ID, copy.id, { sendUpdates: 'all' });
+      Logger.log(`Removed stale out of office invitation: ${getSummaryForLog(copy)}`);
+    });
+    options.pageToken = copies.nextPageToken;
+  } while (options.pageToken);
 }
 
 function getLastSyncedStatus(event) {

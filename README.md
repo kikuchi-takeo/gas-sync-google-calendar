@@ -26,11 +26,12 @@ e.g. You have `a@gmail.com` and `b@gmail.com`
 
 If the statuses differ, the script follows the side that changed its status last. It notifies Slack only when both sides changed to different statuses.
 
-### Primary account
+### Primary account and out of office
 
 Set `IS_PRIMARY` to `true` on **exactly one** of the two accounts.
 
 - Statuses that already differ before the first sync: the primary account wins
+- Out of office events: the primary account creates an `[Out of office] <title>` event and invites the guests, since out of office events cannot have guests
 
 ## How to use
 
